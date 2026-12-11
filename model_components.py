@@ -59,7 +59,7 @@ class UserGraphLayer(nn.Module):
     def forward(self, 
                 user_emb, poi_emb, time_emb, weather_emb,
                 edges,
-                season_emb=None, day_weather_emb=None, month_weather_emb=None,
+                season_emb=None, timezone_weather_emb=None, month_weather_emb=None,
                 e_W_per_edge=None, use_season=False, is_baseline=False,
                 skip_user_agg=False, use_time=True, use_weather=True):
         """
@@ -82,7 +82,7 @@ class UserGraphLayer(nn.Module):
             # Proposed: multi-granular weather & season
             s_idx = edges.get('season_idxs')
             w_now_idx = edges.get('weather_now_idxs')
-            w_day_idx = edges.get('weather_day_idxs')
+            w_tz_idx = edges.get('weather_tz_idxs')
             w_month_idx = edges.get('weather_month_idxs')
             
             # Message using pre-calculated e_W (Weather Context)
@@ -147,20 +147,21 @@ class UserGraphLayer(nn.Module):
             season_counts.index_add_(0, edges['season_idxs'], torch.ones((edges['season_idxs'].size(0), 1), device=season_counts.device))
             new_season_emb = (season_emb + new_season_emb / (season_counts + 1e-9)) / 2
         
-        # 6. Update Day Weather Embeddings
-        # w_day_idx: [num_edges, 3]. Flatten to update.
-        msg_for_day = user_emb[u_idx] + poi_emb[p_idx] # Context
+        # 6. Update Timezone Weather Embeddings
+        # w_tz_idx: [num_edges, 2] (now_timezone, other_timezone). Flatten to update.
+        msg_for_tz = user_emb[u_idx] + poi_emb[p_idx] # Context
         
-        # Repeat context for each of the 3 days
-        msg_expanded = msg_for_day.repeat_interleave(3, dim=0) # [3*num_edges, dim]
-        day_idx_expanded = w_day_idx.view(-1) # [3*num_edges]
+        # Repeat context for each timezone
+        n_tz = w_tz_idx.size(1)
+        msg_expanded = msg_for_tz.repeat_interleave(n_tz, dim=0) # [n_tz*num_edges, dim]
+        tz_idx_expanded = w_tz_idx.reshape(-1) # [n_tz*num_edges]
         
-        new_day_emb = torch.zeros_like(day_weather_emb)
-        day_counts = torch.zeros(day_weather_emb.size(0), 1, device=day_weather_emb.device)
+        new_tz_emb = torch.zeros_like(timezone_weather_emb)
+        tz_counts = torch.zeros(timezone_weather_emb.size(0), 1, device=timezone_weather_emb.device)
         
-        new_day_emb.index_add_(0, day_idx_expanded, msg_expanded)
-        day_counts.index_add_(0, day_idx_expanded, torch.ones((day_idx_expanded.size(0), 1), device=day_counts.device))
-        new_day_emb = (day_weather_emb + new_day_emb / (day_counts + 1e-9)) / 2
+        new_tz_emb.index_add_(0, tz_idx_expanded, msg_expanded)
+        tz_counts.index_add_(0, tz_idx_expanded, torch.ones((tz_idx_expanded.size(0), 1), device=tz_counts.device))
+        new_tz_emb = (timezone_weather_emb + new_tz_emb / (tz_counts + 1e-9)) / 2
             
         new_month_emb = None
         if month_weather_emb is not None:
@@ -170,7 +171,7 @@ class UserGraphLayer(nn.Module):
             month_counts.index_add_(0, w_month_idx, torch.ones((w_month_idx.size(0), 1), device=month_counts.device))
             new_month_emb = (month_weather_emb + new_month_emb / (month_counts + 1e-9)) / 2
 
-        return new_user_emb, new_poi_emb, new_time_emb, new_weather_emb, new_season_emb, new_day_emb, new_month_emb
+        return new_user_emb, new_poi_emb, new_time_emb, new_weather_emb, new_season_emb, new_tz_emb, new_month_emb
 
     def aggregation(self, user_emb, k=5):
         # Optimization: Only aggregate if k > 0
