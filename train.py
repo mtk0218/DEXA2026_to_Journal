@@ -34,24 +34,15 @@ def generate_mock_data(num_users=20, num_pois=100, min_len=5, max_len=20, existi
             if existing:
                 traj.append((poi, time, now_weather_idx, lat, lon, abs_h))
             else:
-                yest, today, tom = np.random.randint(0, 4), np.random.randint(0, 4), np.random.randint(0, 4)
+                now_tz, other_tz = np.random.randint(0, 4), np.random.randint(0, 4)
                 month_w, season = np.random.randint(0, 9), np.random.randint(0, 4)
-                traj.append((poi, time, now_weather_idx, lat, lon, yest, today, tom, month_w, season, abs_h))
+                traj.append((poi, time, now_weather_idx, lat, lon, now_tz, other_tz, month_w, season, abs_h))
             poi_coords[poi] = (float(lat), float(lon))
         data[u] = traj
     return len(data), num_pois, data, poi_coords
 
-def next_session_id(sids, last_dt, dt, session_gap_hours):
-    """直前の訪問から session_gap_hours を超えて空いていれば新しい軌跡IDを振る（None/0以下なら分割しない）"""
-    if not sids: return 0
-    if session_gap_hours and session_gap_hours > 0 and (dt - last_dt).total_seconds() > session_gap_hours * 3600:
-        return sids[-1] + 1
-    return sids[-1]
-
-def load_real_data(city, existing=False, session_gap_hours=0): 
+def load_real_data(city, existing=False): 
     data, POI_list, user_map, traj, current_user_idx, last_raw_user_id, poi_coords = {}, [], {}, [], -1, None, {}
-    # session_ids[u][i]: 同一ユーザ内の軌跡ID（直前の訪問から session_gap_hours 超空いたら新しい軌跡）
-    session_ids, sids, last_dt = {}, [], None
 
     if city == "Boston_all":
         file_path = "boston_1year_checkin_weather.csv"
@@ -71,13 +62,12 @@ def load_real_data(city, existing=False, session_gap_hours=0):
             u_idx = user_map[user_id]
             if last_raw_user_id is None: last_raw_user_id, current_user_idx = user_id, u_idx
             elif last_raw_user_id != user_id:
-                data[current_user_idx], session_ids[current_user_idx] = traj, sids
-                traj, sids, last_dt, last_raw_user_id, current_user_idx = [], [], None, user_id, u_idx
+                data[current_user_idx] = traj
+                traj, last_raw_user_id, current_user_idx = [], user_id, u_idx
             if poi not in POI_list: POI_list.append(poi)
             POI_index = POI_list.index(poi) + 1
             poi_coords[POI_index] = (float(lat), float(lon))
             utc_dt = datetime.strptime(UTC_time, "%a %b %d %H:%M:%S %z %Y")
-            sids.append(next_session_id(sids, last_dt, utc_dt, session_gap_hours)); last_dt = utc_dt
             try: now_weather_index = REALTIME_WEATHER_LIST.index(weather) if not existing else WEATHER_LIST.index(weather)
             except ValueError: now_weather_index = 0
             local_time = utc_dt + timedelta(minutes=int(Timezone))
@@ -87,128 +77,180 @@ def load_real_data(city, existing=False, session_gap_hours=0):
                 try: yesterday_idx = DAY_WEATHER_LIST.index(yesterday); today_idx = DAY_WEATHER_LIST.index(today); tomorrow_idx = DAY_WEATHER_LIST.index(tomorrow)
                 except: yesterday_idx, today_idx, tomorrow_idx = 0, 0, 0
                 traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), yesterday_idx, today_idx, tomorrow_idx, int(month_w), int(season), to_abs_hours(utc_dt)))
-    if current_user_idx != -1: data[current_user_idx], session_ids[current_user_idx] = traj, sids
-    return len(data), len(POI_list) + 1, data, poi_coords, session_ids
+    if current_user_idx != -1: data[current_user_idx] = traj
+    return len(data), len(POI_list) + 1, data, poi_coords
 
-def load_NYC_data(existing=False, session_gap_hours=0):
-    data, poi_map, user_map, poi_coords = {}, {}, {}, {}
-    session_ids, last_datetimes = {}, {}
+def load_NYC_data(file_path="NYC_tourist_trajectories.csv", existing=False):
+    """
+    列: 軌跡番号(user-traj), user_id, 軌跡長, local_time, venue_id, category, lat, lon,
+        now_condition, yesterday_condition, today_condition, tomorrow_condition, monthly_condition, season
+    軌跡番号 "U-S" の S をユーザ U 内の軌跡ID(SID)とし、session_ids[user_idx][i] に格納する。
+    ユーザ埋め込み・ユーザ集約はユーザ(user_id)単位、入力系列・val/test・遷移は軌跡(SID)単位。
+    """
+    data, poi_map, user_map, poi_coords, session_ids = {}, {}, {}, {}, {}
     weather_map = {"Clear": 0, "Cloudy": 1, "Rain": 2, "Snow": 3}
-    with open("NYC_checkin.csv", "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
+    # 日本語はヘッダの「軌跡番号」「軌跡長」のみで、先頭列は位置で読むため使わない。
+    # 文字コードが UTF-8 以外（Shift_JIS 等）でも読めるよう、デコードできないバイトは置換して読む
+    with open(file_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        col = {name: i for i, name in enumerate(header)}
         required_columns = {
-            "user_id", "venue_id", "category_id", "category", "lat", "lon",
-            "local_time", "now_condition", "yesterday_condition",
+            "lat", "lon", "now_condition", "yesterday_condition",
             "today_condition", "tomorrow_condition", "monthly_condition", "season",
         }
-        missing_columns = required_columns - set(reader.fieldnames or [])
+        missing_columns = required_columns - set(col)
         if missing_columns:
-            raise ValueError(f"NYC_checkin.csv is missing columns: {', '.join(sorted(missing_columns))}")
+            raise ValueError(f"{file_path} is missing columns: {', '.join(sorted(missing_columns))}")
 
         for line_num, row in enumerate(reader, start=2):
-            user_id, venue_id = row["user_id"], row["venue_id"]
-            user_idx = user_map.setdefault(user_id, len(user_map))
-            poi_idx = poi_map.setdefault(venue_id, len(poi_map) + 1)
-            data.setdefault(user_idx, [])
-            session_ids.setdefault(user_idx, [])
-
+            if not row: continue
             try:
-                lat, lon = float(row["lat"]), float(row["lon"])
+                # 先頭5列は位置で読む: 軌跡番号, ユーザ番号, 軌跡長, 現地時間, POI ID
+                traj_id, user_id, _traj_len, local_time, venue_id = row[:5]
+                traj_user, sep, sid = traj_id.partition("-")
+                if not sep or not sid:
+                    raise ValueError(f"trajectory id must be 'user-traj', got {traj_id!r}")
+                if traj_user != user_id:
+                    raise ValueError(f"trajectory id {traj_id!r} does not match user_id {user_id!r}")
+
+                lat, lon = float(row[col["lat"]]), float(row[col["lon"]])
                 visit_time = None
                 for time_format in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
                     try:
-                        visit_time = datetime.strptime(row["local_time"], time_format)
+                        visit_time = datetime.strptime(local_time, time_format)
                         break
                     except ValueError:
                         continue
                 if visit_time is None:
-                    raise ValueError(f"unsupported local_time {row['local_time']!r}")
+                    raise ValueError(f"unsupported local_time {local_time!r}")
 
-                now_weather = weather_map[row["now_condition"]]
+                now_weather = weather_map[row[col["now_condition"]]]
                 if existing:
                     trajectory_item = (
-                        poi_idx,
-                        visit_time.hour + visit_time.minute / 60,
-                        now_weather,
-                        lat,
-                        lon,
+                        None, visit_time.hour + visit_time.minute / 60, now_weather, lat, lon,
                         to_abs_hours(visit_time),
                     )
                 else:
-                    yesterday = weather_map[row["yesterday_condition"]]
-                    today = weather_map[row["today_condition"]]
-                    tomorrow = weather_map[row["tomorrow_condition"]]
-                    monthly_condition = int(row["monthly_condition"])
-                    season = int(row["season"])
+                    yesterday = weather_map[row[col["yesterday_condition"]]]
+                    today = weather_map[row[col["today_condition"]]]
+                    tomorrow = weather_map[row[col["tomorrow_condition"]]]
+                    monthly_condition = int(row[col["monthly_condition"]])
+                    season = int(row[col["season"]])
                     if not 0 <= season < 4:
                         raise ValueError(f"season must be between 0 and 3, got {season}")
                     if monthly_condition < 0:
                         raise ValueError(f"monthly_condition must be non-negative, got {monthly_condition}")
                     trajectory_item = (
-                        poi_idx,
-                        visit_time.hour + visit_time.minute / 60,
-                        now_weather,
-                        lat,
-                        lon,
-                        yesterday,
-                        today,
-                        tomorrow,
-                        monthly_condition,
-                        season,
+                        None, visit_time.hour + visit_time.minute / 60, now_weather, lat, lon,
+                        yesterday, today, tomorrow, monthly_condition, season,
                         to_abs_hours(visit_time),
                     )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid NYC_checkin.csv row {line_num}: {exc}") from exc
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid {file_path} row {line_num}: {exc}") from exc
 
+            user_idx = user_map.setdefault(user_id, len(user_map))
+            poi_idx = poi_map.setdefault(venue_id, len(poi_map) + 1)
             poi_coords[poi_idx] = (lat, lon)
-            previous_visits = session_ids[user_idx]
-            last_dt = last_datetimes.get(user_idx)
-            previous_visits.append(next_session_id(previous_visits, last_dt, visit_time, session_gap_hours))
-            last_datetimes[user_idx] = visit_time
-            data[user_idx].append(trajectory_item)
+            data.setdefault(user_idx, []).append((poi_idx,) + trajectory_item[1:])
+            session_ids.setdefault(user_idx, []).append(sid)
 
     return len(user_map), len(poi_map) + 1, data, poi_coords, session_ids
 
-def load_Kyoto_data(existing=False, return_poi_info=False, session_gap_hours=0):
+# --- 旧版: 前日・当日・翌日の3日分の天気 (Kyoto_trip_aoi_min4.csv) ---
+# def load_Kyoto_data(existing=False, return_poi_info=False):
+#     data, POI_list, user_map, traj, current_user_idx, last_raw_user_id, poi_coords = {}, [], {}, [], -1, None, {}
+#     poi_names = {}  # POI_index -> matched_aoi (実際の観光地名)
+#     import csv
+#     if not os.path.exists("Kyoto_trip_aoi_min4.csv"):
+#         print("Error: Kyoto data file not found.")
+#         return 0, 0, {}, {}
+#     with open("Kyoto_trip_aoi_min4.csv", "r", encoding="utf-8-sig") as f:
+#         reader = csv.reader(f)
+#         for parts in reader:
+#             if not parts or parts[0] == "uid": continue
+#             if existing:
+#                 if len(parts) < 7: continue
+#                 user_id, lat, lon, aoi_id, matched_aoi, time, now_w = parts[:7]
+#                 poi = aoi_id
+#             else:
+#                 if len(parts) < 12: continue
+#                 user_id, lat, lon, aoi_id, matched_aoi, time, now_w, yesterday, today, tom, month_w, season = parts[:12]
+#                 poi = aoi_id
+#             if user_id not in user_map: user_map[user_id] = len(user_map)
+#             u_idx = user_map[user_id]
+#             if last_raw_user_id is None: last_raw_user_id, current_user_idx = user_id, u_idx
+#             elif last_raw_user_id != user_id:
+#                 data[current_user_idx] = traj
+#                 traj, last_raw_user_id, current_user_idx = [], user_id, u_idx
+#             if poi not in POI_list: POI_list.append(poi)
+#             POI_index = POI_list.index(poi) + 1
+#             poi_coords[POI_index] = (float(lat), float(lon))
+#             poi_names[POI_index] = matched_aoi
+#             now_weather_index = int(now_w) - 1
+#             local_time = datetime.strptime(time, "%Y/%m/%d %H:%M")
+#             float_time = local_time.hour + local_time.minute / 60
+#             if existing: traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), to_abs_hours(local_time)))
+#             else: traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), int(yesterday)-11, int(today)-11, int(tom)-11, int(month_w)-21, int(season), to_abs_hours(local_time)))
+#     if current_user_idx != -1: data[current_user_idx] = traj
+#     if return_poi_info:
+#         return len(data), len(POI_list) + 1, data, poi_coords, POI_list, poi_names
+#     return len(data), len(POI_list) + 1, data, poi_coords
+
+# --- 新版: 予測対象日の天気傾向を時間帯で前半・後半に分けたもの (kyototrip_weather_mapped_min4.csv) ---
+# 列: uid, lat, lng, aoi_id, matched_aoi, checkTime, weather_time, realtime_weather,
+#     now_timezone, other_timezone, montly_weather, season
+# realtime_weather / now_timezone / other_timezone は KYOTO_WEATHER_LIST の文字列。
+# 提案手法のタプル: (poi, time, now_w, lat, lon, now_tz, other_tz, month, season, abs_hours)
+KYOTO_WEATHER_LIST = ["sunny", "cloudy", "light_rainy", "rainy"]
+KYOTO_NUM_MONTH_WEATHERS = 4  # montly_weather: 0-3
+
+def load_Kyoto_data(existing=False, return_poi_info=False, file_path="kyototrip_weather_mapped_min4.csv"):
     data, POI_list, user_map, traj, current_user_idx, last_raw_user_id, poi_coords = {}, [], {}, [], -1, None, {}
-    session_ids, sids, last_dt = {}, [], None
     poi_names = {}  # POI_index -> matched_aoi (実際の観光地名)
-    import csv
-    if not os.path.exists("Kyoto_trip_aoi_min4.csv"):
-        print("Error: Kyoto data file not found.")
-        return 0, 0, {}, {}
-    with open("Kyoto_trip_aoi_min4.csv", "r", encoding="utf-8-sig") as f:
+    if not os.path.exists(file_path):
+        print(f"Error: Kyoto data file not found: {file_path}")
+        return (0, 0, {}, {}, [], {}) if return_poi_info else (0, 0, {}, {})
+
+    def w_idx(name, col, line_num):
+        try: return KYOTO_WEATHER_LIST.index(name.strip())
+        except ValueError: raise ValueError(f"{file_path} row {line_num}: unknown {col} {name!r}")
+
+    with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f)
-        for parts in reader:
+        for line_num, parts in enumerate(reader, start=1):
             if not parts or parts[0] == "uid": continue
-            if existing:
-                if len(parts) < 7: continue
-                user_id, lat, lon, aoi_id, matched_aoi, time, now_w = parts[:7]
-                poi = aoi_id
-            else:
-                if len(parts) < 12: continue
-                user_id, lat, lon, aoi_id, matched_aoi, time, now_w, yesterday, today, tom, month_w, season = parts[:12]
-                poi = aoi_id
+            if len(parts) < 12: continue
+            user_id, lat, lon, aoi_id, matched_aoi, check_time, _weather_time, now_w, now_tz, other_tz, month_w, season = parts[:12]
+            poi = aoi_id
             if user_id not in user_map: user_map[user_id] = len(user_map)
             u_idx = user_map[user_id]
             if last_raw_user_id is None: last_raw_user_id, current_user_idx = user_id, u_idx
             elif last_raw_user_id != user_id:
-                data[current_user_idx], session_ids[current_user_idx] = traj, sids
-                traj, sids, last_dt, last_raw_user_id, current_user_idx = [], [], None, user_id, u_idx
+                data[current_user_idx] = traj
+                traj, last_raw_user_id, current_user_idx = [], user_id, u_idx
             if poi not in POI_list: POI_list.append(poi)
             POI_index = POI_list.index(poi) + 1
             poi_coords[POI_index] = (float(lat), float(lon))
             poi_names[POI_index] = matched_aoi
-            now_weather_index = int(now_w) - 1
-            local_time = datetime.strptime(time, "%Y/%m/%d %H:%M")
-            sids.append(next_session_id(sids, last_dt, local_time, session_gap_hours)); last_dt = local_time
+            now_weather_index = w_idx(now_w, "realtime_weather", line_num)
+            local_time = datetime.strptime(check_time, "%Y/%m/%d %H:%M")
             float_time = local_time.hour + local_time.minute / 60
-            if existing: traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), to_abs_hours(local_time)))
-            else: traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), int(yesterday)-11, int(today)-11, int(tom)-11, int(month_w)-21, int(season), to_abs_hours(local_time)))
-    if current_user_idx != -1: data[current_user_idx], session_ids[current_user_idx] = traj, sids
+            if existing:
+                traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon), to_abs_hours(local_time)))
+            else:
+                month_idx, season_idx = int(month_w), int(season)
+                if not 0 <= month_idx < KYOTO_NUM_MONTH_WEATHERS:
+                    raise ValueError(f"{file_path} row {line_num}: montly_weather must be 0-{KYOTO_NUM_MONTH_WEATHERS-1}, got {month_idx}")
+                if not 0 <= season_idx < 4:
+                    raise ValueError(f"{file_path} row {line_num}: season must be 0-3, got {season_idx}")
+                traj.append((POI_index, float_time, now_weather_index, float(lat), float(lon),
+                             w_idx(now_tz, "now_timezone", line_num), w_idx(other_tz, "other_timezone", line_num),
+                             month_idx, season_idx, to_abs_hours(local_time)))
+    if current_user_idx != -1: data[current_user_idx] = traj
     if return_poi_info:
-        return len(data), len(POI_list) + 1, data, poi_coords, POI_list, poi_names, session_ids
-    return len(data), len(POI_list) + 1, data, poi_coords, session_ids
+        return len(data), len(POI_list) + 1, data, poi_coords, POI_list, poi_names
+    return len(data), len(POI_list) + 1, data, poi_coords
 
 def compute_dist_scale(dataset, seq_len, pct=95):
     """学習サンプルの入力系列内ペア (i<j) の距離[km]・時間差[h] の pct パーセンタイルを返す（正規化の上限 D_max）"""
@@ -236,25 +278,25 @@ class TransNegSampler:
         self.key2id, codes = {}, []
         for smp in train_dataset.data_samples:
             h, tgt = smp['input_seq'][-1], smp['target']
-            has_full = len(h) >= 11
+            has_full = len(h) >= 10
             key = self._key(smp['user_id'], int(h[1]), h[2],
-                            *(h[5:10] if has_full else (0, 0, 0, 0, 0)))
+                            *(h[5:9] if has_full else (0, 0, 0, 0)))
             cid = self.key2id.setdefault(key, len(self.key2id))
             codes.append(cid * num_pois + int(tgt[0]))
         self.forbidden = torch.unique(torch.tensor(codes, dtype=torch.long)).to(device)
         print(f"TransNegSampler: contexts(user, r)={len(self.key2id)}, known transitions={self.forbidden.numel()}")
 
-    def _key(self, user, time_idx, now_w, y, t, tm, month, season):
+    def _key(self, user, time_idx, now_w, now_tz, other_tz, month, season):
         k = [int(user), int(time_idx) if self.use_time else -1, int(now_w) if self.use_weather else -1]
         if not self.is_baseline:
-            k += [int(y), int(t), int(tm), int(month), int(season) if self.use_season else -1]
+            k += [int(now_tz), int(other_tz), int(month), int(season) if self.use_season else -1]
         return tuple(k)
 
     def sample(self, batch, target_poi):
         """batch の各サンプルについて負例 tail を1つ返す（POI index 1..num_pois-1）"""
         n, device = target_poi.size(0), target_poi.device
         cols = [batch['user_id'], batch['head_time'].long(), batch['head_now_weather'],
-                batch['head_yesterday_weather'], batch['head_today_weather'], batch['head_tomorrow_weather'],
+                batch['head_now_tz_weather'], batch['head_other_tz_weather'],
                 batch['head_month_weather'], batch['head_season']]
         rows = torch.stack([c.cpu().long() for c in cols], dim=1).tolist()
         cid = torch.tensor([self.key2id.get(self._key(*r), -1) for r in rows], dtype=torch.long, device=device)
@@ -370,8 +412,8 @@ def train_epoch(model, dataloader, optimizer, num_pois, edges, poi_coords, lambd
         optimizer.zero_grad()
         
         gnn_out = model.forward_gnn(edges)
-        if len(gnn_out) == 4: (refined_u, refined_p, refined_t, refined_w), refined_s, refined_day, refined_month = gnn_out, None, None, None
-        else: refined_u, refined_p, refined_t, refined_w, refined_s, refined_day, refined_month = gnn_out
+        if len(gnn_out) == 4: (refined_u, refined_p, refined_t, refined_w), refined_s, refined_tz, refined_month = gnn_out, None, None, None
+        else: refined_u, refined_p, refined_t, refined_w, refined_s, refined_tz, refined_month = gnn_out
         
         cands = torch.arange(1, num_pois).unsqueeze(0).repeat(user_id.size(0), 1).to(device)
         cand_coords = coord_tensor[cands]
@@ -383,15 +425,14 @@ def train_epoch(model, dataloader, optimizer, num_pois, edges, poi_coords, lambd
             traj_emb_for_agg = refined_p[traj_poi]
             enhanced_history = model.enhance_poi_rep(traj_emb_for_agg, mask=mask)
         
-        traj_w_day = torch.stack([batch['traj_yesterday_weather'].to(device), batch['traj_today_weather'].to(device), batch['traj_tomorrow_weather'].to(device)], dim=2)
-        target_w_day = torch.stack([batch['target_yesterday_weather'].to(device), batch['target_today_weather'].to(device), batch['target_tomorrow_weather'].to(device)], dim=1)
+        traj_w_tz = torch.stack([batch['traj_now_tz_weather'].to(device), batch['traj_other_tz_weather'].to(device)], dim=2)
         
         scores = model.predict(
             user_id, traj_poi, traj_time, traj_lat, traj_lon, cands, cand_lats, cand_lons,
             batch['traj_abs_time'].to(device), batch['target_abs_time'].to(device),
             mask=mask, p_emb_all=refined_p, enhanced_history=enhanced_history,
-            u_emb_all=refined_u, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, d_emb_all=refined_day, m_emb_all=refined_month,
-            traj_w_now=batch['traj_now_weather'].to(device), traj_w_day=traj_w_day, traj_w_month=batch['traj_month_weather'].to(device), traj_season=batch['traj_season'].to(device)
+            u_emb_all=refined_u, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, tz_emb_all=refined_tz, m_emb_all=refined_month,
+            traj_w_now=batch['traj_now_weather'].to(device), traj_w_tz=traj_w_tz, traj_w_month=batch['traj_month_weather'].to(device), traj_season=batch['traj_season'].to(device)
         )
         target_idx = target_poi - 1
         rec_loss = compute_rec_loss(scores, target_idx, rec_loss_type)
@@ -403,8 +444,8 @@ def train_epoch(model, dataloader, optimizer, num_pois, edges, poi_coords, lambd
             if model.is_baseline:
                 trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w)
             else:
-                head_w_day_seq = torch.stack([batch['head_yesterday_weather'].to(device), batch['head_today_weather'].to(device), batch['head_tomorrow_weather'].to(device)], dim=1)
-                trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, r_season_idx=batch['head_season'].to(device), r_day_seq_idx=head_w_day_seq, r_month_idx=batch['head_month_weather'].to(device), u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, d_emb_all=refined_day, m_emb_all=refined_month)
+                head_w_tz = torch.stack([batch['head_now_tz_weather'].to(device), batch['head_other_tz_weather'].to(device)], dim=1)
+                trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, r_season_idx=batch['head_season'].to(device), r_tz_idx=head_w_tz, r_month_idx=batch['head_month_weather'].to(device), u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, tz_emb_all=refined_tz, m_emb_all=refined_month)
         
         if loss_weighter is not None and not skip_trans_loss: loss = loss_weighter(rec_loss, trans_loss)
         else: loss = rec_loss + lambda_weight * trans_loss
@@ -437,8 +478,8 @@ def evaluate(model, dataloader, num_pois, edges, poi_coords, lambda_weight=0.1, 
             mask = batch['mask'].to(device)
             
             gnn_out = model.forward_gnn(edges)
-            if len(gnn_out) == 4: (refined_u, refined_p, refined_t, refined_w), refined_s, refined_day, refined_month = gnn_out, None, None, None
-            else: refined_u, refined_p, refined_t, refined_w, refined_s, refined_day, refined_month = gnn_out
+            if len(gnn_out) == 4: (refined_u, refined_p, refined_t, refined_w), refined_s, refined_tz, refined_month = gnn_out, None, None, None
+            else: refined_u, refined_p, refined_t, refined_w, refined_s, refined_tz, refined_month = gnn_out
             
             cands = torch.arange(1, num_pois).unsqueeze(0).repeat(user_id.size(0), 1).to(device)
             cand_coords = coord_tensor[cands]
@@ -449,15 +490,14 @@ def evaluate(model, dataloader, num_pois, edges, poi_coords, lambda_weight=0.1, 
             else:
                 traj_emb_for_agg = refined_p[traj_poi]
                 enhanced_history = model.enhance_poi_rep(traj_emb_for_agg, mask=mask)
-            traj_w_day = torch.stack([batch['traj_yesterday_weather'].to(device), batch['traj_today_weather'].to(device), batch['traj_tomorrow_weather'].to(device)], dim=2)
-            target_w_day = torch.stack([batch['target_yesterday_weather'].to(device), batch['target_today_weather'].to(device), batch['target_tomorrow_weather'].to(device)], dim=1)
+            traj_w_tz = torch.stack([batch['traj_now_tz_weather'].to(device), batch['traj_other_tz_weather'].to(device)], dim=2)
             
             scores = model.predict(
                 user_id, traj_poi, traj_time, traj_lat, traj_lon, cands, cand_lats, cand_lons,
             batch['traj_abs_time'].to(device), batch['target_abs_time'].to(device),
                 mask=mask, p_emb_all=refined_p, enhanced_history=enhanced_history,
-                u_emb_all=refined_u, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, d_emb_all=refined_day, m_emb_all=refined_month,
-                traj_w_now=batch['traj_now_weather'].to(device), traj_w_day=traj_w_day, traj_w_month=batch['traj_month_weather'].to(device), traj_season=batch['traj_season'].to(device)
+                u_emb_all=refined_u, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, tz_emb_all=refined_tz, m_emb_all=refined_month,
+                traj_w_now=batch['traj_now_weather'].to(device), traj_w_tz=traj_w_tz, traj_w_month=batch['traj_month_weather'].to(device), traj_season=batch['traj_season'].to(device)
             )
             target_idx = target_poi - 1
             rec_loss = compute_rec_loss(scores, target_idx, rec_loss_type, training=False)
@@ -469,8 +509,8 @@ def evaluate(model, dataloader, num_pois, edges, poi_coords, lambda_weight=0.1, 
                 if model.is_baseline:
                     trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w)
                 else:
-                    head_w_day_seq = torch.stack([batch['head_yesterday_weather'].to(device), batch['head_today_weather'].to(device), batch['head_tomorrow_weather'].to(device)], dim=1)
-                    trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, r_season_idx=batch['head_season'].to(device), r_day_seq_idx=head_w_day_seq, r_month_idx=batch['head_month_weather'].to(device), u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, d_emb_all=refined_day, m_emb_all=refined_month)
+                    head_w_tz = torch.stack([batch['head_now_tz_weather'].to(device), batch['head_other_tz_weather'].to(device)], dim=1)
+                    trans_loss = model.calc_translation_loss(head_poi, head_time.long(), head_now_weather, target_poi, neg_tail, r_season_idx=batch['head_season'].to(device), r_tz_idx=head_w_tz, r_month_idx=batch['head_month_weather'].to(device), u_emb_all=refined_u, p_emb_all=refined_p, t_emb_all=refined_t, w_emb_all=refined_w, s_emb_all=refined_s, tz_emb_all=refined_tz, m_emb_all=refined_month)
             
             if loss_weighter is not None and not skip_trans_loss: loss = rec_loss + loss_weighter.effective_lambda() * trans_loss
             else: loss = rec_loss + lambda_weight * trans_loss
@@ -484,7 +524,7 @@ def evaluate(model, dataloader, num_pois, edges, poi_coords, lambda_weight=0.1, 
     return (total_loss/total_samples, total_rec_loss/total_samples, total_trans_loss/total_samples, total_acc1/total_samples, total_acc5/total_samples, total_acc10/total_samples, total_mrr/total_samples, total_ndcg10/total_samples, total_acc20/total_samples) if total_samples > 0 else (0,0,0,0,0,0,0,0,0)
 
 def main(lamda_weight, city='A', resume=True, seed=42, use_season=True, use_gnn=True, existing=False, 
-         skip_user_agg=False, skip_poi_agg=False, skip_trans_loss=False, use_enhanced_traj=False, enhanced_traj_k=6, epochs=100, session_gap_hours=0, split_scope='both', leak=False,
+         skip_user_agg=False, skip_poi_agg=False, skip_trans_loss=False, use_enhanced_traj=False, enhanced_traj_k=6, epochs=100, data_file=None, split_scope='both', leak=False,
          use_time=True, use_weather=True, dist_norm='legacy', dist_pct=95, auto_lambda=False, auto_lambda_max=None, rec_loss='sampled_ce', seq_len=10, select_metric='ndcg10', trans_neg='constrained'):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
@@ -499,34 +539,39 @@ def main(lamda_weight, city='A', resume=True, seed=42, use_season=True, use_gnn=
         'USE_TIME': use_time, 'USE_WEATHER': use_weather,
         'SKIP_USER_AGG': skip_user_agg, 'SKIP_POI_AGG': skip_poi_agg, 'SKIP_TRANS_LOSS': skip_trans_loss,
         'USE_ENHANCED_TRAJ': use_enhanced_traj, 'ENHANCED_TRAJ_K': enhanced_traj_k,
-        'SESSION_GAP_HOURS': session_gap_hours, 'SPLIT_SCOPE': split_scope, 'LEAK': leak,
+        'DATA_FILE': data_file, 'SPLIT_SCOPE': split_scope, 'LEAK': leak,
         'DIST_NORM': dist_norm, 'DIST_PCT': dist_pct, 'REC_LOSS': rec_loss,
         'SELECT_METRIC': select_metric
     }
     session_ids = None  # None の場合はユーザ単位の1本の軌跡として扱う
     
     if city == "NYC":
-        num_users, num_pois, raw_data, poi_coords, session_ids = load_NYC_data(existing=existing, session_gap_hours=session_gap_hours)
+        data_file = data_file or "NYC_tourist_trajectories.csv"
+        num_users, num_pois, raw_data, poi_coords, session_ids = load_NYC_data(data_file, existing=existing)
         num_now_weathers = 4
-        num_day_weathers, num_month_weathers = (1, 1) if existing else (4, 5)
+        num_tz_weathers, num_month_weathers = (1, 1) if existing else (4, 5)
     elif city == "Kyoto":
-        num_users, num_pois, raw_data, poi_coords, POI_list, poi_names, session_ids = load_Kyoto_data(existing=existing, return_poi_info=True, session_gap_hours=session_gap_hours)
-        num_now_weathers, num_day_weathers, num_month_weathers = 10, (1 if existing else 4), (1 if existing else 4)
+        data_file = data_file or "kyototrip_weather_mapped_min4.csv"
+        num_users, num_pois, raw_data, poi_coords, POI_list, poi_names = load_Kyoto_data(existing=existing, return_poi_info=True, file_path=data_file)
+        num_now_weathers = len(KYOTO_WEATHER_LIST)
+        num_tz_weathers, num_month_weathers = (1 if existing else len(KYOTO_WEATHER_LIST)), (1 if existing else KYOTO_NUM_MONTH_WEATHERS)
     elif city == "Boston_all" or city == "Boston_tour":
-        num_users, num_pois, raw_data, poi_coords, session_ids = load_real_data(city, existing=existing, session_gap_hours=session_gap_hours)
+        data_file = "boston_1year_checkin_weather.csv" if city == "Boston_all" else "Boston_tourism_weather.csv"
+        num_users, num_pois, raw_data, poi_coords = load_real_data(city, existing=existing)
         num_now_weathers = len(REALTIME_WEATHER_LIST) if not existing else len(WEATHER_LIST)
-        num_day_weathers, num_month_weathers = (1 if existing else len(DAY_WEATHER_LIST)), (1 if existing else 9)
+        num_tz_weathers, num_month_weathers = (1 if existing else len(DAY_WEATHER_LIST)), (1 if existing else 9)
     else:
         num_users, num_pois, raw_data, poi_coords = generate_mock_data(existing=existing)
-        num_now_weathers, num_day_weathers, num_month_weathers = len(REALTIME_WEATHER_LIST), (1 if existing else 4), (1 if existing else 9)
+        num_now_weathers, num_tz_weathers, num_month_weathers = len(REALTIME_WEATHER_LIST), (1 if existing else 4), (1 if existing else 9)
     
     print(f"Loaded {city} Data: Users={num_users}, POIs={num_pois}")
-    num_sessions = sum(len(set(s)) for s in session_ids.values()) if session_ids else num_users
-    split_by_gap = num_sessions > num_users  # 実際に軌跡が分割されたか
+    # session_ids: データファイルで定義された軌跡ID（NYC のみ。その他はユーザ単位の1本の軌跡）
     # split_scope: 軌跡の区切りを入力系列(input)・グラフの遷移エッジ(graph)のどちらに適用するか
-    input_session_ids = session_ids if split_by_gap and split_scope in ('input', 'both') else None
-    graph_session_ids = session_ids if split_by_gap and split_scope in ('graph', 'both') else None
-    if split_by_gap: print(f"Trajectories (gap > {session_gap_hours:g}h で分割, 適用先: {split_scope}): {num_sessions}")
+    input_session_ids = session_ids if session_ids and split_scope in ('input', 'both') else None
+    graph_session_ids = session_ids if session_ids and split_scope in ('graph', 'both') else None
+    if session_ids:
+        num_sessions = sum(len(set(s)) for s in session_ids.values())
+        print(f"Trajectories (データファイルの軌跡ID, 適用先: {split_scope}): {num_sessions}")
     train_dataset = CheckinDataset(raw_data, seq_len=Config['SEQ_LEN'], num_pois=num_pois, usage='train', session_ids=input_session_ids)
     val_dataset = CheckinDataset(raw_data, seq_len=Config['SEQ_LEN'], num_pois=num_pois, usage='validation', session_ids=input_session_ids)
     test_dataset = CheckinDataset(raw_data, seq_len=Config['SEQ_LEN'], num_pois=num_pois, usage='test', session_ids=input_session_ids)
@@ -536,7 +581,7 @@ def main(lamda_weight, city='A', resume=True, seed=42, use_season=True, use_gnn=
     test_loader = DataLoader(test_dataset, batch_size=Config['BATCH_SIZE'], shuffle=False)
     
     model = TWTransNet(
-        num_users, num_pois, Config['EMBED_DIM'], 24, num_now_weathers, num_day_weathers, num_month_weathers, 
+        num_users, num_pois, Config['EMBED_DIM'], 24, num_now_weathers, num_tz_weathers, num_month_weathers, 
         Config['DROPOUT'], Config['GAMMA'], use_season=Config['USE_SEASON'], use_gnn=Config['USE_GNN'], 
         is_baseline=existing, skip_user_agg=Config['SKIP_USER_AGG'], skip_poi_agg=Config['SKIP_POI_AGG'],
         use_enhanced_traj=Config['USE_ENHANCED_TRAJ'], enhanced_traj_k=Config['ENHANCED_TRAJ_K'],
@@ -591,7 +636,8 @@ def main(lamda_weight, city='A', resume=True, seed=42, use_season=True, use_gnn=
                       (f"_enhanced_traj_k{enhanced_traj_k}" if use_enhanced_traj else "") + \
                       ("_noweather" if not use_weather else "") + \
                       ("_notime" if not use_time else "") + \
-                      (f"_gap{session_gap_hours:g}h_{split_scope}" if split_by_gap else "") + \
+                      (f"_{os.path.splitext(os.path.basename(data_file))[0]}" if data_file else "") + \
+                      (f"_{split_scope}" if session_ids and split_scope != 'both' else "") + \
                       ("_leak" if leak else "") + \
                       (f"_distlog{dist_pct:g}" if dist_norm == 'log' else "") + \
                       (("_autolambda" + (f"_max{auto_lambda_max:g}" if auto_lambda_max else "")) if loss_weighter is not None else "") + \
@@ -686,7 +732,7 @@ if __name__ == "__main__":
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--city', type=str, default='NYC'); parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--existing', action='store_true')
-    parser.add_argument('--session_gap', type=float, default=0, help='同一ユーザでこの時間(h)を超えて間隔が空いたら別の軌跡とみなす（0以下で分割しない＝従来どおり）')
+    parser.add_argument('--data_file', type=str, default=None, help='NYC のデータファイル（既定: NYC_tourist_trajectories.csv）。1列目 "user-traj" の traj を軌跡IDとして扱う')
     parser.add_argument('--leak', action='store_true', help='検証・テストの正解をグラフから除外しない（リークあり、比較実験用）')
     parser.add_argument('--dist_norm', type=str, default='legacy', choices=['legacy', 'log'],
                         help='時空間ペナルティ: legacy=w·log(1+d)（従来式）, log=softplus(θ)·min(log(1+d)/log(1+D),1)（D は学習データのパーセンタイル）')
@@ -696,4 +742,4 @@ if __name__ == "__main__":
     parser.add_argument('--trans_neg', type=str, default='constrained', choices=['constrained', 'uniform'],
                         help='翻訳損失の負例 tail: constrained=CAAI の制約 (a) 正解と異なる (b) 同ユーザ・同文脈 r で遷移済みの POI を除く, uniform=制約なし一様（旧版）')
     args = parser.parse_args()
-    main(args.lamda, city=args.city, resume=not args.fresh, seed=args.seed, use_season=not args.no_season, use_gnn=not args.no_gnn, existing=args.existing, skip_user_agg=args.no_user_agg, skip_poi_agg=args.no_poi_agg, skip_trans_loss=args.no_trans_loss, use_enhanced_traj=args.enhance_traj, enhanced_traj_k=args.enhance_k, epochs=args.epochs, session_gap_hours=args.session_gap, split_scope=args.split_scope, leak=args.leak, use_time=not args.no_time, use_weather=not args.no_weather, dist_norm=args.dist_norm, dist_pct=args.dist_pct, auto_lambda=args.auto_lambda, auto_lambda_max=args.auto_lambda_max, rec_loss=args.rec_loss, seq_len=args.seq_len, select_metric=args.select_metric, trans_neg=args.trans_neg)
+    main(args.lamda, city=args.city, resume=not args.fresh, seed=args.seed, use_season=not args.no_season, use_gnn=not args.no_gnn, existing=args.existing, skip_user_agg=args.no_user_agg, skip_poi_agg=args.no_poi_agg, skip_trans_loss=args.no_trans_loss, use_enhanced_traj=args.enhance_traj, enhanced_traj_k=args.enhance_k, epochs=args.epochs, data_file=args.data_file, split_scope=args.split_scope, leak=args.leak, use_time=not args.no_time, use_weather=not args.no_weather, dist_norm=args.dist_norm, dist_pct=args.dist_pct, auto_lambda=args.auto_lambda, auto_lambda_max=args.auto_lambda_max, rec_loss=args.rec_loss, seq_len=args.seq_len, select_metric=args.select_metric, trans_neg=args.trans_neg)
