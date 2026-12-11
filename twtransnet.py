@@ -5,7 +5,7 @@ from .model_components import TransLayer, UserGraphLayer, SpatialTemporalSelfAtt
 
 class TWTransNet(nn.Module):
     def __init__(self, num_users, num_pois, embed_dim=50, num_times=24, num_now_weathers=8, 
-                 num_day_weathers=4, num_month_weathers=9, dropout=0.1, gamma=1.0, 
+                 num_timezone_weathers=4, num_month_weathers=9, dropout=0.1, gamma=1.0, 
                  use_season=True, use_gnn=True, is_baseline=False, skip_user_agg=False, skip_poi_agg=False,
                  use_enhanced_traj=False, enhanced_traj_k=6, use_time=True, use_weather=True, seq_len=10, dist_norm='legacy'):
         super(TWTransNet, self).__init__()
@@ -37,7 +37,8 @@ class TWTransNet(nn.Module):
         
         if not self.is_baseline:
             # Proposed Extra Contexts
-            self.day_weather_embedding = nn.Embedding(num_day_weathers, embed_dim)
+            # 予測対象日の天気傾向（チェックインを含む時間帯 now_timezone / 残りの時間帯 other_timezone）
+            self.timezone_weather_embedding = nn.Embedding(num_timezone_weathers, embed_dim)
             self.month_weather_embedding = nn.Embedding(num_month_weathers, embed_dim)
             if self.use_season:
                 self.season_embedding = nn.Embedding(4, embed_dim)
@@ -45,16 +46,17 @@ class TWTransNet(nn.Module):
                 self.season_embedding = None
             
             # Context Aggregation Parameters
-            self.W_day_agg = nn.Linear(3 * embed_dim, embed_dim)
-            self.b_d = nn.Parameter(torch.zeros(embed_dim))
+            # [e_now_tz ; e_other_tz] (2d) -> d
+            self.W_timezone_agg = nn.Linear(2 * embed_dim, embed_dim)
+            self.b_tz = nn.Parameter(torch.zeros(embed_dim))
             self.W_weather_agg = nn.Linear(3 * embed_dim, embed_dim)
             self.b_w = nn.Parameter(torch.zeros(embed_dim))
         else:
             # Undefined weights for baseline
-            self.day_weather_embedding = None
+            self.timezone_weather_embedding = None
             self.month_weather_embedding = None
             self.season_embedding = None
-            self.W_day_agg = None
+            self.W_timezone_agg = None
             self.W_weather_agg = None
 
         # Eq (8) POI Aggregation Parameters (Common)
@@ -80,7 +82,7 @@ class TWTransNet(nn.Module):
         nn.init.xavier_uniform_(self.time_embedding.weight)
         nn.init.xavier_uniform_(self.weather_now_embedding.weight)
         if not self.is_baseline:
-            nn.init.xavier_uniform_(self.day_weather_embedding.weight)
+            nn.init.xavier_uniform_(self.timezone_weather_embedding.weight)
             nn.init.xavier_uniform_(self.month_weather_embedding.weight)
             if self.use_season:
                 nn.init.xavier_uniform_(self.season_embedding.weight)
@@ -99,41 +101,42 @@ class TWTransNet(nn.Module):
         if not self.use_gnn:
             # Proposed method: Return original weights if GNN is disabled
             s_emb = self.season_embedding.weight if self.use_season else None
-            d_emb = self.day_weather_embedding.weight
+            tz_emb = self.timezone_weather_embedding.weight
             m_emb = self.month_weather_embedding.weight
-            return u_emb, p_emb, t_emb, w_now_emb, s_emb, d_emb, m_emb
+            return u_emb, p_emb, t_emb, w_now_emb, s_emb, tz_emb, m_emb
 
         # Proposed method: Build multi-granular context first and run GNN
         s_emb = self.season_embedding.weight if self.use_season else None
-        d_emb = self.day_weather_embedding.weight
+        tz_emb = self.timezone_weather_embedding.weight
         m_emb = self.month_weather_embedding.weight
 
         # Pre-compute e_W for message passing
         e_now = w_now_emb[edges['weather_now_idxs']]
         if not self.use_weather: e_now = torch.zeros_like(e_now)
-        w_day_seq_idx = edges['weather_day_idxs']
-        w_yesterday = d_emb[w_day_seq_idx[:, 0]]
-        w_today = d_emb[w_day_seq_idx[:, 1]]
-        w_tomorrow = d_emb[w_day_seq_idx[:, 2]]
-        
-        concat_day = torch.cat([w_yesterday, w_today, w_tomorrow], dim=1)
-        e_day = torch.matmul(concat_day, self.W_day_agg.weight.t()) + self.b_d
+        e_tz = self.timezone_context(edges['weather_tz_idxs'], tz_emb)
         
         e_month = m_emb[edges['weather_month_idxs']]
-        concat_weather = torch.cat([e_now, e_day, e_month], dim=1)
+        concat_weather = torch.cat([e_now, e_tz, e_month], dim=1)
         e_W = torch.matmul(concat_weather, self.W_weather_agg.weight.t()) + self.b_w
 
         return self.gnn_layer(
             u_emb, p_emb, t_emb, w_now_emb, edges,
-            season_emb=s_emb, day_weather_emb=d_emb, month_weather_emb=m_emb,
+            season_emb=s_emb, timezone_weather_emb=tz_emb, month_weather_emb=m_emb,
             e_W_per_edge=e_W, use_season=self.use_season, is_baseline=False,
             skip_user_agg=self.skip_user_agg, use_time=self.use_time, use_weather=self.use_weather
         )
 
+    def timezone_context(self, tz_idx, tz_emb_all=None):
+        """予測対象日の時間帯別天気 [..., 2] (now_timezone, other_timezone) を
+        e_tz = W_tz [e_now_tz ; e_other_tz] + b_tz に集約する"""
+        tz_all = tz_emb_all if tz_emb_all is not None else self.timezone_weather_embedding.weight
+        concat_tz = torch.cat([tz_all[tz_idx[..., 0]], tz_all[tz_idx[..., 1]]], dim=-1)
+        return torch.matmul(concat_tz, self.W_timezone_agg.weight.t()) + self.b_tz
+
     def calc_translation_loss(self, head_idx, r_time_idx, r_weather_idx, tail_idx, neg_tail_idx, 
-                              r_season_idx=None, r_day_seq_idx=None, r_month_idx=None,
+                              r_season_idx=None, r_tz_idx=None, r_month_idx=None,
                               u_emb_all=None, p_emb_all=None, t_emb_all=None, w_emb_all=None,
-                              s_emb_all=None, d_emb_all=None, m_emb_all=None):
+                              s_emb_all=None, tz_emb_all=None, m_emb_all=None):
         
         if self.is_baseline:
             # Baseline: Time + Weather (Single)
@@ -157,16 +160,10 @@ class TWTransNet(nn.Module):
             if not self.use_time: r_time = 0
             if not self.use_weather: r_w_now = torch.zeros_like(r_w_now)
             
-            if d_emb_all is not None:
-                 r_w_minus = d_emb_all[r_day_seq_idx[:, 0]]; r_w_curr = d_emb_all[r_day_seq_idx[:, 1]]; r_w_plus = d_emb_all[r_day_seq_idx[:, 2]]
-            else:
-                 r_w_minus = self.day_weather_embedding(r_day_seq_idx[:, 0]); r_w_curr = self.day_weather_embedding(r_day_seq_idx[:, 1]); r_w_plus = self.day_weather_embedding(r_day_seq_idx[:, 2])
-            
-            concat_day = torch.cat([r_w_minus, r_w_curr, r_w_plus], dim=1)
-            e_day = torch.matmul(concat_day, self.W_day_agg.weight.t()) + self.b_d
+            e_tz = self.timezone_context(r_tz_idx, tz_emb_all)
             
             e_month = m_emb_all[r_month_idx] if m_emb_all is not None else self.month_weather_embedding(r_month_idx)
-            concat_weather = torch.cat([r_w_now, e_day, e_month], dim=1)
+            concat_weather = torch.cat([r_w_now, e_tz, e_month], dim=1)
             e_W = torch.matmul(concat_weather, self.W_weather_agg.weight.t()) + self.b_w
             
             if self.use_season:
@@ -222,9 +219,9 @@ class TWTransNet(nn.Module):
 
     def predict(self, user_idx, traj_poi_idx, traj_time_vec, traj_lat, traj_lon, candidate_poi_indices,
                 cand_lat, cand_lon, traj_abs_time, target_abs_time, mask=None, p_emb_all=None, enhanced_history=None,
-                traj_w_now=None, traj_w_day=None, traj_w_month=None, traj_season=None,
+                traj_w_now=None, traj_w_tz=None, traj_w_month=None, traj_season=None,
                 u_emb_all=None, t_emb_all=None, w_emb_all=None,
-                s_emb_all=None, d_emb_all=None, m_emb_all=None):
+                s_emb_all=None, tz_emb_all=None, m_emb_all=None):
         """
         traj_time_vec: 時刻(0-24h)。タイムカテゴリ(24段階)の埋め込みにのみ使用
         traj_abs_time / target_abs_time: 絶対時間[h]。近接嗜好の d_t にのみ使用
@@ -248,18 +245,11 @@ class TWTransNet(nn.Module):
             e_now = w_emb_all[traj_w_now] if w_emb_all is not None else self.weather_now_embedding(traj_w_now)
             if not self.use_weather: e_now = torch.zeros_like(e_now)
             
-            # Day Weather
-            if d_emb_all is not None:
-                w_yest = d_emb_all[traj_w_day[:, :, 0]]; w_curr = d_emb_all[traj_w_day[:, :, 1]]; w_next = d_emb_all[traj_w_day[:, :, 2]]
-            else:
-                w_yest = self.day_weather_embedding(traj_w_day[:, :, 0])
-                w_curr = self.day_weather_embedding(traj_w_day[:, :, 1])
-                w_next = self.day_weather_embedding(traj_w_day[:, :, 2])
-            concat_day = torch.cat([w_yest, w_curr, w_next], dim=-1)
-            e_day = torch.matmul(concat_day, self.W_day_agg.weight.t()) + self.b_d
+            # 時間帯別天気 (traj_w_tz: [batch, seq, 2])
+            e_tz = self.timezone_context(traj_w_tz, tz_emb_all)
             
             e_month = m_emb_all[traj_w_month] if m_emb_all is not None else self.month_weather_embedding(traj_w_month)
-            concat_weather = torch.cat([e_now, e_day, e_month], dim=-1)
+            concat_weather = torch.cat([e_now, e_tz, e_month], dim=-1)
             e_W = torch.matmul(concat_weather, self.W_weather_agg.weight.t()) + self.b_w
             
             if self.use_season:
