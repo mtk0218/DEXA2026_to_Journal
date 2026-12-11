@@ -7,30 +7,30 @@ def build_interaction_graph(raw_data, device='cpu', session_ids=None):
     prev_poi_idxs / has_prev: 直前POI→現POI の遷移（POI遷移グラフ G_T の構築用）
     session_ids: {user: [軌跡ID, ...]}。指定時は軌跡の境界をまたぐ遷移を作らない
     """
-    u_list, p_list, t_list, w_now_list, w_day_list, w_month_list, s_list = [], [], [], [], [], [], []
+    u_list, p_list, t_list, w_now_list, w_tz_list, w_month_list, s_list = [], [], [], [], [], [], []
     prev_p_list, has_prev_list = [], []
 
     for u_id, traj in raw_data.items():
         sids = session_ids.get(u_id) if session_ids else None
         for i, item in enumerate(traj):
             # Supports both baseline (poi, time, weather, lat, lon, abs) and
-            # proposed (poi, time, weather, lat, lon, yest, today, tom, month, season, abs) tuples
+            # proposed (poi, time, weather, lat, lon, now_tz, other_tz, month, season, abs) tuples
             poi, time_val, now_weather = item[0], item[1], item[2]
 
             # Map float time to index (0-23)
             time_idx = int(time_val) % 24
 
-            if len(item) >= 11:
-                three_day_weather = [item[5], item[6], item[7]]
-                month_weather, season = item[8], item[9]
+            if len(item) >= 10:
+                tz_weather = [item[5], item[6]]
+                month_weather, season = item[7], item[8]
             else:
-                three_day_weather, month_weather, season = [0, 0, 0], 0, 0
+                tz_weather, month_weather, season = [0, 0], 0, 0
 
             u_list.append(u_id)
             p_list.append(poi)
             t_list.append(time_idx)
             w_now_list.append(now_weather)
-            w_day_list.append(three_day_weather)
+            w_tz_list.append(tz_weather)
             w_month_list.append(month_weather)
             s_list.append(season)
 
@@ -46,7 +46,7 @@ def build_interaction_graph(raw_data, device='cpu', session_ids=None):
         'time_idxs': torch.tensor(t_list, dtype=torch.long).to(device),
         'weather_now_idxs': torch.tensor(w_now_list, dtype=torch.long).to(device),
         'weather_idxs': torch.tensor(w_now_list, dtype=torch.long).to(device), # Alias for baseline
-        'weather_day_idxs': torch.tensor(w_day_list, dtype=torch.long).to(device),
+        'weather_tz_idxs': torch.tensor(w_tz_list, dtype=torch.long).reshape(-1, 2).to(device),
         'weather_month_idxs': torch.tensor(w_month_list, dtype=torch.long).to(device),
         'season_idxs': torch.tensor(s_list, dtype=torch.long).to(device),
     }
