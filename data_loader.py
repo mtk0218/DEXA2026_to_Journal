@@ -127,15 +127,15 @@ class CheckinDataset(Dataset):
         abs_times    = [x[-1] - base_abs for x in input_seq]
         target_abs   = target[-1] - base_abs
 
-        has_full = len(input_seq[0]) >= 11
+        # 提案手法のタプル: (poi, time, now_w, lat, lon, now_tz, other_tz, month, season, abs)
+        has_full = len(input_seq[0]) >= 10
         if has_full:
-            yests   = [x[5] for x in input_seq]
-            todays  = [x[6] for x in input_seq]
-            toms    = [x[7] for x in input_seq]
-            months  = [x[8] for x in input_seq]
-            seasons = [x[9] for x in input_seq]
+            now_tzs   = [x[5] for x in input_seq]
+            other_tzs = [x[6] for x in input_seq]
+            months    = [x[7] for x in input_seq]
+            seasons   = [x[8] for x in input_seq]
         else:
-            yests = todays = toms = months = seasons = [0] * len(input_seq)
+            now_tzs = other_tzs = months = seasons = [0] * len(input_seq)
 
         # Padding
         curr_len = len(pois)
@@ -147,9 +147,8 @@ class CheckinDataset(Dataset):
             now_weathers = [0]   * pad + now_weathers
             lats         = [0.0] * pad + lats
             lons         = [0.0] * pad + lons
-            yests        = [0]   * pad + yests
-            todays       = [0]   * pad + todays
-            toms         = [0]   * pad + toms
+            now_tzs      = [0]   * pad + now_tzs
+            other_tzs    = [0]   * pad + other_tzs
             months       = [0]   * pad + months
             seasons      = [0]   * pad + seasons
             mask = [0] * pad + [1] * curr_len
@@ -161,9 +160,8 @@ class CheckinDataset(Dataset):
             now_weathers = now_weathers[offset:]
             lats         = lats[offset:]
             lons         = lons[offset:]
-            yests        = yests[offset:]
-            todays       = todays[offset:]
-            toms         = toms[offset:]
+            now_tzs      = now_tzs[offset:]
+            other_tzs    = other_tzs[offset:]
             months       = months[offset:]
             seasons      = seasons[offset:]
             mask = [1] * self.seq_len
@@ -173,11 +171,11 @@ class CheckinDataset(Dataset):
         head_poi, head_time, head_now_w = input_seq[-1][:3]
 
         if has_full:
-            tar_y, tar_t, tar_tm, tar_m, tar_s = target[5:10]
-            hed_y, hed_t, hed_tm, hed_m, hed_s = input_seq[-1][5:10]
+            tar_ntz, tar_otz, tar_m, tar_s = target[5:9]
+            hed_ntz, hed_otz, hed_m, hed_s = input_seq[-1][5:9]
         else:
-            tar_y = tar_t = tar_tm = tar_m = tar_s = 0
-            hed_y = hed_t = hed_tm = hed_m = hed_s = 0
+            tar_ntz = tar_otz = tar_m = tar_s = 0
+            hed_ntz = hed_otz = hed_m = hed_s = 0
 
         return {
             'user_id':                  torch.tensor(user_id,       dtype=torch.long),
@@ -187,9 +185,8 @@ class CheckinDataset(Dataset):
             'traj_now_weather':         torch.tensor(now_weathers,  dtype=torch.long),
             'traj_lat':                 torch.tensor(lats,          dtype=torch.float),
             'traj_lon':                 torch.tensor(lons,          dtype=torch.float),
-            'traj_yesterday_weather':   torch.tensor(yests,         dtype=torch.long),
-            'traj_today_weather':       torch.tensor(todays,        dtype=torch.long),
-            'traj_tomorrow_weather':    torch.tensor(toms,          dtype=torch.long),
+            'traj_now_tz_weather':      torch.tensor(now_tzs,       dtype=torch.long),
+            'traj_other_tz_weather':    torch.tensor(other_tzs,     dtype=torch.long),
             'traj_month_weather':       torch.tensor(months,        dtype=torch.long),
             'traj_season':              torch.tensor(seasons,       dtype=torch.long),
             'mask':                     torch.tensor(mask,          dtype=torch.long),
@@ -201,17 +198,15 @@ class CheckinDataset(Dataset):
             'target_now_weather':       torch.tensor(target_now_w,  dtype=torch.long),
             'target_lat':               torch.tensor(target_lat,    dtype=torch.float),
             'target_lon':               torch.tensor(target_lon,    dtype=torch.float),
-            'target_yesterday_weather': torch.tensor(tar_y,         dtype=torch.long),
-            'target_today_weather':     torch.tensor(tar_t,         dtype=torch.long),
-            'target_tomorrow_weather':  torch.tensor(tar_tm,        dtype=torch.long),
+            'target_now_tz_weather':    torch.tensor(tar_ntz,       dtype=torch.long),
+            'target_other_tz_weather':  torch.tensor(tar_otz,       dtype=torch.long),
             'target_month_weather':     torch.tensor(tar_m,         dtype=torch.long),
             'target_season':            torch.tensor(tar_s,         dtype=torch.long),
 
             'head_time':                torch.tensor(head_time,     dtype=torch.float),
             'head_now_weather':         torch.tensor(head_now_w,    dtype=torch.long),
-            'head_yesterday_weather':   torch.tensor(hed_y,         dtype=torch.long),
-            'head_today_weather':       torch.tensor(hed_t,         dtype=torch.long),
-            'head_tomorrow_weather':    torch.tensor(hed_tm,        dtype=torch.long),
+            'head_now_tz_weather':      torch.tensor(hed_ntz,       dtype=torch.long),
+            'head_other_tz_weather':    torch.tensor(hed_otz,       dtype=torch.long),
             'head_month_weather':       torch.tensor(hed_m,         dtype=torch.long),
             'head_season':              torch.tensor(hed_s,         dtype=torch.long),
 
